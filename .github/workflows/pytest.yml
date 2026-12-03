@@ -6,65 +6,100 @@ on:
 
 jobs:
   test:
+    name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package and test deps
-        run: |
-          python -m pip install --upgrade pip
-          pip install -c constraints.txt -e .[dev]
+      - name: Install project and development dependencies
+        run: pip install -c constraints.txt -e .[dev]
 
-      - name: Run tests
-        run: |
-          pytest -q
+      - name: Run test suite
+        run: python -m pytest
 
-  # Editable installs (-e) never exercise wheel packaging, so a broken wheel
-  # can pass tests and still fail every real `pip install` from source.
-  # This job builds the actual wheel and installs it into a clean venv.
   wheel-gate:
+    name: Wheel Build and Installation Verification
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.13"
+
+      - name: Install package build tool
+        run: python -m pip install build
 
       - name: Build wheel
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build
+        run: python -m build --wheel
 
-      - name: Verify wheel has no duplicate entries and ships data files
+      - name: Validate built wheel contents
         run: |
           python - <<'PY'
-          import glob, zipfile, collections
-          whl = glob.glob("dist/*.whl")[0]
-          names = zipfile.ZipFile(whl).namelist()
-          dupes = [n for n, c in collections.Counter(names).items() if c > 1]
-          assert not dupes, f"duplicate entries in wheel: {dupes}"
-          assert "agent_reach/skill/SKILL.md" in names, "SKILL.md missing from wheel"
-          for prefix in ("agent_reach/guides/", "agent_reach/scripts/", "agent_reach/skill/references/"):
-              assert any(n.startswith(prefix) for n in names), f"{prefix} missing from wheel"
-          print(f"wheel OK: {len(names)} entries, no duplicates, data files present")
+          import glob
+          import zipfile
+
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected exactly one built wheel, found: {wheels}")
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = archive.namelist()
+
+          duplicate_names = sorted({name for name in names if names.count(name) > 1})
+          if duplicate_names:
+              raise SystemExit(f"Wheel contains duplicate-name entries: {duplicate_names}")
+
+          skill_description = "agent_reach/skill/SKILL.md"
+          if skill_description not in names:
+              raise SystemExit(f"Wheel is missing {skill_description}")
+
+          resource_kinds = {
+              "guide": "agent_reach/guides/",
+              "helper script": "agent_reach/scripts/",
+              "skill reference material": "agent_reach/skill/references/",
+          }
+          for kind, prefix in resource_kinds.items():
+              entries = [
+                  name for name in names
+                  if name.startswith(prefix) and not name.endswith("/")
+              ]
+              if not entries:
+                  raise SystemExit(f"Wheel is missing a {kind} entry under {prefix}")
+              print(f"{kind}: {entries[0]}")
           PY
 
-      - name: Smoke-install wheel into clean venv
+      - name: Create clean virtual environment
+        run: python -m venv "${{ runner.temp }}/wheel-venv"
+
+      - name: Install built wheel
         run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/pip install --quiet dist/*.whl
-          /tmp/smoke/bin/agent-reach version
-          cd /tmp && /tmp/smoke/bin/python -c "import agent_reach; from importlib.resources import files; assert (files('agent_reach')/'skill'/'SKILL.md').is_file(); print('SKILL.md ships in site-packages OK')"
+          "${{ runner.temp }}/wheel-venv/bin/python" -m pip install dist/*.whl
+
+      - name: Verify installed command-line entry point
+        run: |
+          "${{ runner.temp }}/wheel-venv/bin/agent-reach" version
+
+      - name: Verify installed skill description resource
+        working-directory: ${{ runner.temp }}
+        run: |
+          "${{ runner.temp }}/wheel-venv/bin/python" - <<'PY'
+          from importlib.resources import files
+
+          skill_description = files("agent_reach").joinpath("skill", "SKILL.md")
+          if not skill_description.is_file():
+              raise SystemExit(f"Installed skill description is not a file: {skill_description}")
+          print(skill_description)
+          PY
